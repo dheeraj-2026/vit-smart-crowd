@@ -294,5 +294,6 @@ class Forecaster(Protocol):
 ```
 
 - **Plugging in without editing routes:** Set `ANALYTICS_PROVIDER="your_module:register"` in `.env`. On app startup, the backend calls `register()`, which invokes `register_provider(wait=..., forecaster=...)`.
-- **Fault isolation:** Any exception raised inside a provider is logged and safely degrades that field to `null` in `GET /api/v1/venues/live`.
+- **Fault isolation:** Any exception raised inside a provider is logged and safely degrades that field to `null` in `GET /api/v1/venues/live` and `WS /ws/live` snapshots.
+- **Forecast serialization & horizon:** When a `Forecaster` is registered, the backend passes the last 24 hours of gap-filled `RollupRow` history and `horizon_buckets=12` (60 minutes). Each `ForecastPoint` serializes in `analytics.forecast[]` as `{"bucket_start": "<RFC3339 UTC>", "predicted_occupancy": <float>, "predicted_wait_minutes": <float | null>}`.
 - **Historical query helper:** `await get_rollup_history(session, venue_id, start, end, fill_gaps=True) -> list[RollupRow]`.

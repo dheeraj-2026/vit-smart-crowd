@@ -18,6 +18,7 @@ from app.routers.health import router as health_router
 from app.routers.ingest import router as ingest_router
 from app.routers.venues import router as venues_router
 from app.routers.ws import router as ws_router
+from app.services.analytics_interface import load_provider_from_spec
 from app.services.broadcaster import LiveBroadcaster
 from app.services.midnight_reset import midnight_reset_loop, run_midnight_reset_once
 
@@ -40,6 +41,16 @@ def create_app(
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         _engine, session_factory = init_db(cfg)
         stop_event = asyncio.Event()
+
+        # Load optional analytics provider plugin without touching router code
+        if cfg.analytics_provider:
+            try:
+                load_provider_from_spec(cfg.analytics_provider)
+            except Exception:
+                logger.exception(
+                    "Failed to load ANALYTICS_PROVIDER=%r; continuing without analytics plugin",
+                    cfg.analytics_provider,
+                )
 
         # Missed-midnight catch-up on startup
         try:

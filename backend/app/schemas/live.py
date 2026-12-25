@@ -10,12 +10,20 @@ from pydantic import BaseModel
 VenueStatus = Literal["low", "moderate", "high", "full"]
 
 
+class ForecastPointSchema(BaseModel):
+    """Serialized forecast point inside VenueAnalytics."""
+
+    bucket_start: datetime
+    predicted_occupancy: float
+    predicted_wait_minutes: float | None = None
+
+
 class VenueAnalytics(BaseModel):
     """Analytics summary embedded in each live venue snapshot."""
 
     arrival_rate_lambda_per_min: float
     est_wait_minutes: float | None = None
-    forecast: list[dict[str, object]] | None = None
+    forecast: list[ForecastPointSchema] | None = None
 
 
 class LiveVenueItem(BaseModel):
