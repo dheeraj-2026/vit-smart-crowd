@@ -19,6 +19,7 @@ from app.schemas.ingest import (
     SingleEventResponse,
 )
 from app.services import ingestion_service
+from app.services.broadcaster import LiveBroadcaster, get_broadcaster
 
 router = APIRouter(prefix="/api/v1", tags=["ingestion"])
 
@@ -35,6 +36,7 @@ async def ingest_single_event(
     session: Annotated[AsyncSession, Depends(get_session)],
     clock: Annotated[Clock, Depends(get_clock)],
     settings: Annotated[Settings, Depends(get_settings)],
+    broadcaster: Annotated[LiveBroadcaster, Depends(get_broadcaster)],
     x_request_id: Annotated[str | None, Header(alias="X-Request-ID")] = None,
 ) -> SingleEventResponse:
     """Ingest a single crossing event (202 Accepted on new event, 200 OK on duplicate)."""
@@ -46,6 +48,14 @@ async def ingest_single_event(
         settings=settings,
         request_id=x_request_id,
     )
+    if outcome.affected_venue_ids:
+        await broadcaster.publish_affected_venues(
+            session,
+            outcome.affected_venue_ids,
+            cause=outcome.cause,
+            server_ts=clock.now_utc(),
+            request_id=x_request_id,
+        )
     response.status_code = (
         status.HTTP_200_OK if outcome.is_duplicate else status.HTTP_202_ACCEPTED
     )
@@ -63,6 +73,7 @@ async def ingest_batch_events(
     session: Annotated[AsyncSession, Depends(get_session)],
     clock: Annotated[Clock, Depends(get_clock)],
     settings: Annotated[Settings, Depends(get_settings)],
+    broadcaster: Annotated[LiveBroadcaster, Depends(get_broadcaster)],
     x_request_id: Annotated[str | None, Header(alias="X-Request-ID")] = None,
 ) -> BatchEventResponse:
     """Ingest a batch of up to max_batch_size (500) crossing events with partial success."""
@@ -83,4 +94,12 @@ async def ingest_batch_events(
         settings=settings,
         request_id=x_request_id,
     )
+    if outcome.affected_venue_ids:
+        await broadcaster.publish_affected_venues(
+            session,
+            outcome.affected_venue_ids,
+            cause=outcome.cause,
+            server_ts=clock.now_utc(),
+            request_id=x_request_id,
+        )
     return outcome.response

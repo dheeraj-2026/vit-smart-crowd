@@ -96,6 +96,8 @@ async def client(
         update(VenueLiveState).values(
             business_date=frozen_clock.today_local(test_settings.tz),
             raw_occupancy=0,
+            kalman_occupancy=0.0,
+            kalman_variance_p=test_settings.kalman_p0,
             last_event_ts=None,
             version=0,
         )

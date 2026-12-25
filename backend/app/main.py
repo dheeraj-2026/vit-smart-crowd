@@ -2,30 +2,72 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from app.core.clock import Clock, SystemClock
 from app.core.config import Settings, get_settings
 from app.core.logging import configure_logging
 from app.db.session import dispose_db, init_db
 from app.routers.health import router as health_router
 from app.routers.ingest import router as ingest_router
+from app.routers.venues import router as venues_router
+from app.routers.ws import router as ws_router
+from app.services.broadcaster import LiveBroadcaster
+from app.services.midnight_reset import midnight_reset_loop, run_midnight_reset_once
+
+logger = logging.getLogger(__name__)
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    clock: Clock | None = None,
+) -> FastAPI:
     """Create and configure the FastAPI application instance."""
     cfg = settings or get_settings()
+    app_clock: Clock = clock or SystemClock()
     configure_logging(cfg.log_level)
+
+    broadcaster = LiveBroadcaster()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        init_db(cfg)
+        _engine, session_factory = init_db(cfg)
+        stop_event = asyncio.Event()
+
+        # Missed-midnight catch-up on startup
+        try:
+            async with session_factory() as session:
+                await run_midnight_reset_once(
+                    session,
+                    clock=app_clock,
+                    settings=cfg,
+                    broadcaster=broadcaster,
+                )
+        except Exception:
+            logger.exception("Missed-midnight catch-up failed on startup")
+
+        reset_task = asyncio.create_task(
+            midnight_reset_loop(
+                session_factory,
+                clock=app_clock,
+                settings=cfg,
+                broadcaster=broadcaster,
+                stop_event=stop_event,
+            )
+        )
         try:
             yield
         finally:
+            stop_event.set()
+            reset_task.cancel()
+            await asyncio.gather(reset_task, return_exceptions=True)
             await dispose_db()
 
     application = FastAPI(
@@ -33,6 +75,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+    application.state.broadcaster = broadcaster
 
     if cfg.cors_origins:
         application.add_middleware(
@@ -45,6 +88,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application.include_router(health_router)
     application.include_router(ingest_router)
+    application.include_router(venues_router)
+    application.include_router(ws_router)
     return application
 
 

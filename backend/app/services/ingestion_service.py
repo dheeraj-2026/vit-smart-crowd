@@ -24,6 +24,7 @@ from app.schemas.ingest import (
     SingleEventRequest,
     SingleEventResponse,
 )
+from app.services.live_state_service import KalmanOccupancyHook
 from app.services.rollup_service import floor_5min, recompute_touched_buckets
 
 
@@ -170,6 +171,9 @@ async def ingest_single_event(
             affected_venue_ids=(),
         )
 
+    hook: OccupancyStateHook = (
+        state_hook if state_hook is not None else KalmanOccupancyHook(settings)
+    )
     affected_venues: list[str] = []
     delta = _direction_delta(payload.direction)
     if is_prev_day:
@@ -183,10 +187,9 @@ async def ingest_single_event(
         state.raw_occupancy += delta
         if not is_late:
             state.last_event_ts = payload.event_ts
-            if state_hook is not None:
-                state_hook.on_in_order_event(state, delta)
-        elif state_hook is not None:
-            state_hook.on_late_same_day_batch_end(state, delta)
+            hook.on_in_order_event(state, delta)
+        else:
+            hook.on_late_same_day_batch_end(state, delta)
         state.version += 1
         state.updated_at = now_utc
         affected_venues.append(venue.id)
@@ -283,6 +286,10 @@ async def ingest_batch_events(
     touched_buckets: set[tuple[str, datetime]] = set()
     affected_venues: list[str] = []
 
+    hook: OccupancyStateHook = (
+        state_hook if state_hook is not None else KalmanOccupancyHook(settings)
+    )
+
     if valid_by_venue:
         ordered_venue_ids = sorted(valid_by_venue.keys())
         # Acquire FOR UPDATE locks in ascending venue_id order BEFORE any raw event insert.
@@ -353,14 +360,13 @@ async def ingest_batch_events(
 
                 if not is_late:
                     state.last_event_ts = item.event_ts
-                    if state_hook is not None:
-                        state_hook.on_in_order_event(state, delta)
+                    hook.on_in_order_event(state, delta)
                 else:
                     has_late_same_day = True
                     late_same_day_net_delta += delta
 
-            if has_late_same_day and state_hook is not None:
-                state_hook.on_late_same_day_batch_end(state, late_same_day_net_delta)
+            if has_late_same_day:
+                hook.on_late_same_day_batch_end(state, late_same_day_net_delta)
 
             if venue_live_updated:
                 state.version += 1

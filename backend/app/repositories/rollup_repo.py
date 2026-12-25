@@ -85,3 +85,50 @@ async def get_rollup_bucket(
     )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def get_rollups_in_range(
+    session: AsyncSession,
+    *,
+    venue_id: str,
+    start_bucket: datetime,
+    end_ts: datetime,
+) -> list[Venue5MinRollup]:
+    """Fetch 5-minute rollup rows for venue_id with start_bucket <= bucket_start < end_ts."""
+    stmt = (
+        select(Venue5MinRollup)
+        .where(
+            Venue5MinRollup.venue_id == venue_id,
+            Venue5MinRollup.bucket_start >= start_bucket,
+            Venue5MinRollup.bucket_start < end_ts,
+        )
+        .order_by(Venue5MinRollup.bucket_start.asc())
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
+
+
+async def get_recent_arrival_rates(
+    session: AsyncSession,
+    *,
+    min_bucket_start: datetime,
+    max_bucket_start: datetime,
+) -> dict[str, float]:
+    """Return latest arrival_rate_lambda per venue within [min_bucket_start, max_bucket_start]."""
+    stmt = (
+        select(Venue5MinRollup)
+        .where(
+            Venue5MinRollup.bucket_start >= min_bucket_start,
+            Venue5MinRollup.bucket_start <= max_bucket_start,
+        )
+        .order_by(
+            Venue5MinRollup.venue_id.asc(),
+            Venue5MinRollup.bucket_start.desc(),
+        )
+    )
+    result = await session.execute(stmt)
+    rates: dict[str, float] = {}
+    for row in result.scalars().all():
+        if row.venue_id not in rates:
+            rates[row.venue_id] = float(row.arrival_rate_lambda)
+    return rates
