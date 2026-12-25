@@ -77,6 +77,7 @@ class Forecaster(Protocol):
 
 _wait_estimator: WaitTimeEstimator | None = None
 _forecaster: Forecaster | None = None
+_provider_generation: int = 0
 
 
 def register_provider(
@@ -84,18 +85,25 @@ def register_provider(
     forecaster: Forecaster | None = None,
 ) -> None:
     """Register optional wait-time estimator and/or forecaster providers."""
-    global _wait_estimator, _forecaster
+    global _wait_estimator, _forecaster, _provider_generation
     if wait is not None:
         _wait_estimator = wait
     if forecaster is not None:
         _forecaster = forecaster
+    _provider_generation += 1
 
 
 def clear_providers() -> None:
     """Reset registered analytics providers to None (primarily for testing)."""
-    global _wait_estimator, _forecaster
+    global _wait_estimator, _forecaster, _provider_generation
     _wait_estimator = None
     _forecaster = None
+    _provider_generation += 1
+
+
+def get_provider_generation() -> int:
+    """Return a monotonic counter bumped whenever providers are registered or cleared."""
+    return _provider_generation
 
 
 def get_wait_estimator() -> WaitTimeEstimator | None:

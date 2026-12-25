@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import FrozenClock
 from app.models.live_state import VenueLiveState
-from app.services.live_state_service import classify_status
+from app.services.live_state_service import classify_status, compute_display_metrics
 
 
 def test_classify_status_thresholds() -> None:
@@ -24,6 +24,14 @@ def test_classify_status_thresholds() -> None:
     assert classify_status(0.999) == "high"
     assert classify_status(1.0) == "full"
     assert classify_status(1.25) == "full"
+
+
+def test_compute_display_metrics_uses_half_up_rounding_matching_js_math_round() -> None:
+    """M4: 0.5 and 2.5 round half-up (1 and 3) to match JS Math.round."""
+    assert compute_display_metrics(0.5, 100)[0] == 1
+    assert compute_display_metrics(2.5, 100)[0] == 3
+    assert compute_display_metrics(2.499, 100)[0] == 2
+    assert compute_display_metrics(-1.5, 100)[0] == 0
 
 
 @pytest.mark.asyncio
@@ -100,6 +108,7 @@ async def test_get_venues_live_returns_all_five_venues_and_ws_seq(
     door = venues1["demo_doorway"]
     assert door["raw_occupancy"] == 1
     assert door["kalman_occupancy"] > 0.0
+    assert door["version"] == 1
     assert door["occupancy_display"] == round(door["kalman_occupancy"])
     assert door["utilization"] == pytest.approx(door["occupancy_display"] / 50)
     assert door["analytics"]["arrival_rate_lambda_per_min"] == pytest.approx(0.2)

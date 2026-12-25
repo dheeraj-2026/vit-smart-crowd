@@ -163,3 +163,101 @@ async def test_kalman_wired_into_single_and_late_batch_ingestion(
     assert state.raw_occupancy == 3
     assert math.isclose(state.kalman_occupancy, expected_after_late.estimate, rel_tol=1e-9)
     assert math.isclose(state.kalman_variance_p, expected_after_late.variance, rel_tol=1e-9)
+
+
+@pytest.mark.asyncio
+async def test_mixed_batch_holds_late_delta_aside_until_in_order_kalman_steps_finish(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    frozen_clock: FrozenClock,
+    test_settings: Settings,
+    hardware_api_key: str,
+) -> None:
+    """M2: Mixed batch runs in-order Kalman (R) first, then applies late net delta with R_late."""
+    now = frozen_clock.now_utc()
+    headers = {"X-API-Key": hardware_api_key}
+    kf = KalmanFilter1D(
+        q=test_settings.kalman_q,
+        r=test_settings.kalman_r,
+        late_r_multiplier=test_settings.kalman_late_r_multiplier,
+    )
+
+    # 1. Anchor event at t = now - 5m (raw=1)
+    t_anchor = now - timedelta(minutes=5)
+    r_anchor = await client.post(
+        "/api/v1/events",
+        headers=headers,
+        json={
+            "event_id": str(uuid.uuid4()),
+            "venue_id": "demo_doorway",
+            "device_id": "esp32-door-01",
+            "source": "hardware",
+            "direction": "IN",
+            "event_ts": t_anchor.isoformat(),
+        },
+    )
+    assert r_anchor.status_code == 202
+    expected_after_anchor = kf.update(KalmanState(0.0, test_settings.kalman_p0), 1.0)
+
+    # 2. Mixed batch: 2 late same-day INs (t=-12m, t=-10m) + 1 in-order IN (t=-1m)
+    t_in_order = now - timedelta(minutes=1)
+    r_batch = await client.post(
+        "/api/v1/events/batch",
+        headers=headers,
+        json={
+            "device_id": "esp32-door-01",
+            "source": "hardware",
+            "events": [
+                {
+                    "event_id": str(uuid.uuid4()),
+                    "venue_id": "demo_doorway",
+                    "device_id": "esp32-door-01",
+                    "source": "hardware",
+                    "direction": "IN",
+                    "event_ts": (now - timedelta(minutes=12)).isoformat(),
+                    "buffered": True,
+                },
+                {
+                    "event_id": str(uuid.uuid4()),
+                    "venue_id": "demo_doorway",
+                    "device_id": "esp32-door-01",
+                    "source": "hardware",
+                    "direction": "IN",
+                    "event_ts": (now - timedelta(minutes=10)).isoformat(),
+                    "buffered": True,
+                },
+                {
+                    "event_id": str(uuid.uuid4()),
+                    "venue_id": "demo_doorway",
+                    "device_id": "esp32-door-01",
+                    "source": "hardware",
+                    "direction": "IN",
+                    "event_ts": t_in_order.isoformat(),
+                    "buffered": False,
+                },
+            ],
+        },
+    )
+    assert r_batch.status_code == 202
+    assert r_batch.json()["accepted"] == 3
+    assert r_batch.json()["late"] == 2
+
+    # Expected: in-order event updates with R against raw=2 (1+1),
+    # THEN late net delta (+2) updates raw to 4 and applies ONE R_late correction.
+    expected_after_in_order = kf.update(expected_after_anchor, 2.0)
+    expected_final = kf.update_late(expected_after_in_order, 4.0)
+
+    # Verify this differs from the buggy order (applying late delta to raw before in-order step)
+    buggy_step = kf.update(expected_after_anchor, 4.0)
+    buggy_final = kf.update_late(buggy_step, 4.0)
+    assert not math.isclose(expected_final.estimate, buggy_final.estimate, rel_tol=1e-3)
+
+    state = (
+        await db_session.execute(
+            select(VenueLiveState).where(VenueLiveState.venue_id == "demo_doorway")
+        )
+    ).scalar_one()
+    assert state.raw_occupancy == 4
+    assert state.last_event_ts == t_in_order
+    assert math.isclose(state.kalman_occupancy, expected_final.estimate, rel_tol=1e-9)
+    assert math.isclose(state.kalman_variance_p, expected_final.variance, rel_tol=1e-9)

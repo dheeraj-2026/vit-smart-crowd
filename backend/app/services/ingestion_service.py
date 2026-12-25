@@ -16,7 +16,7 @@ from app.core.config import Settings
 from app.core.security import authorize_envelope, authorize_venue, is_venue_permitted
 from app.models.api_client import ApiClient
 from app.models.live_state import VenueLiveState
-from app.repositories import event_repo, live_state_repo
+from app.repositories import event_repo, live_state_repo, reset_log_repo
 from app.schemas.ingest import (
     BatchEventRequest,
     BatchEventResponse,
@@ -24,7 +24,10 @@ from app.schemas.ingest import (
     SingleEventRequest,
     SingleEventResponse,
 )
+from app.schemas.ws import WsDeltaCause
+from app.services.broadcaster import VenueDeltaSnapshot
 from app.services.live_state_service import KalmanOccupancyHook
+from app.services.midnight_reset import rollover_venue_state_locked
 from app.services.rollup_service import floor_5min, recompute_touched_buckets
 
 
@@ -48,6 +51,7 @@ class SingleIngestOutcome:
     is_duplicate: bool
     affected_venue_ids: tuple[str, ...]
     cause: Literal["event", "backfill"] = "event"
+    delta_snapshots: tuple[tuple[VenueDeltaSnapshot, WsDeltaCause], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -57,6 +61,7 @@ class BatchIngestOutcome:
     response: BatchEventResponse
     affected_venue_ids: tuple[str, ...]
     cause: Literal["batch", "backfill"] = "batch"
+    delta_snapshots: tuple[tuple[VenueDeltaSnapshot, WsDeltaCause], ...] = ()
 
 
 def validate_timestamp_window(
@@ -83,6 +88,11 @@ def business_day_start_utc(business_date: date, venue_timezone: str) -> datetime
 
 def _direction_delta(direction: Literal["IN", "OUT"]) -> int:
     return 1 if direction == "IN" else -1
+
+
+def _reset_log_date_for_prev_day_event(event_ts: datetime, venue_tz: ZoneInfo) -> date:
+    """Return the daily_reset_log.business_date that closed the event's local business day."""
+    return event_ts.astimezone(venue_tz).date() + timedelta(days=1)
 
 
 async def ingest_single_event(
@@ -137,6 +147,19 @@ async def ingest_single_event(
             detail=f"Missing venue_live_state row for venue_id: {venue.id}",
         )
 
+    # Guard against delayed or failed midnight scheduler by rolling over stale business_date
+    # atomically under the existing FOR UPDATE lock before classifying the event.
+    venue_tz = ZoneInfo(venue.timezone)
+    today_local = clock.today_local(venue_tz)
+    rolled_over = await rollover_venue_state_locked(
+        session,
+        venue=venue,
+        state=state,
+        today_local=today_local,
+        now_utc=now_utc,
+        settings=settings,
+    )
+
     bday_start = business_day_start_utc(state.business_date, venue.timezone)
     is_prev_day = payload.event_ts < bday_start
     is_late = is_prev_day or (
@@ -160,6 +183,11 @@ async def ingest_single_event(
     if not inserted:
         existing = await event_repo.get_event_by_event_id(session, payload.event_id)
         existing_late = existing.is_late if existing is not None else False
+        dup_deltas: list[tuple[VenueDeltaSnapshot, WsDeltaCause]] = []
+        dup_affected: list[str] = []
+        if rolled_over:
+            dup_deltas.append((VenueDeltaSnapshot.from_models(venue, state), "midnight_reset"))
+            dup_affected.append(venue.id)
         await session.commit()
         return SingleIngestOutcome(
             response=SingleEventResponse(
@@ -168,21 +196,33 @@ async def ingest_single_event(
                 late=existing_late,
             ),
             is_duplicate=True,
-            affected_venue_ids=(),
+            affected_venue_ids=tuple(dup_affected),
+            delta_snapshots=tuple(dup_deltas),
         )
 
     hook: OccupancyStateHook = (
         state_hook if state_hook is not None else KalmanOccupancyHook(settings)
     )
     affected_venues: list[str] = []
+    delta_snapshots: list[tuple[VenueDeltaSnapshot, WsDeltaCause]] = []
+    cause: Literal["event", "backfill"] = "backfill" if is_late else "event"
     delta = _direction_delta(payload.direction)
+
     if is_prev_day:
-        await live_state_repo.increment_late_events_after_reset(
+        reset_target_date = _reset_log_date_for_prev_day_event(payload.event_ts, venue_tz)
+        await reset_log_repo.increment_late_events_after_reset(
             session,
             venue_id=venue.id,
-            business_date=state.business_date,
+            business_date=reset_target_date,
             delta=1,
+            now_utc=now_utc,
+            default_variance=settings.kalman_p0,
         )
+        if rolled_over:
+            affected_venues.append(venue.id)
+            delta_snapshots.append(
+                (VenueDeltaSnapshot.from_models(venue, state), "midnight_reset")
+            )
     else:
         state.raw_occupancy += delta
         if not is_late:
@@ -193,6 +233,7 @@ async def ingest_single_event(
         state.version += 1
         state.updated_at = now_utc
         affected_venues.append(venue.id)
+        delta_snapshots.append((VenueDeltaSnapshot.from_models(venue, state), cause))
 
     bucket_start = floor_5min(payload.event_ts)
     await recompute_touched_buckets(
@@ -202,7 +243,6 @@ async def ingest_single_event(
     )
     await session.commit()
 
-    cause: Literal["event", "backfill"] = "backfill" if is_late else "event"
     return SingleIngestOutcome(
         response=SingleEventResponse(
             status="accepted",
@@ -212,6 +252,7 @@ async def ingest_single_event(
         is_duplicate=False,
         affected_venue_ids=tuple(affected_venues),
         cause=cause,
+        delta_snapshots=tuple(delta_snapshots),
     )
 
 
@@ -285,6 +326,7 @@ async def ingest_batch_events(
     late = 0
     touched_buckets: set[tuple[str, datetime]] = set()
     affected_venues: list[str] = []
+    delta_snapshots: list[tuple[VenueDeltaSnapshot, WsDeltaCause]] = []
 
     hook: OccupancyStateHook = (
         state_hook if state_hook is not None else KalmanOccupancyHook(settings)
@@ -304,6 +346,17 @@ async def ingest_batch_events(
                     detail=f"Missing venue_live_state row for venue_id: {venue_id}",
                 )
 
+            venue_tz = ZoneInfo(venue.timezone)
+            today_local = clock.today_local(venue_tz)
+            rolled_over = await rollover_venue_state_locked(
+                session,
+                venue=venue,
+                state=state,
+                today_local=today_local,
+                now_utc=now_utc,
+                settings=settings,
+            )
+
             bday_start = business_day_start_utc(state.business_date, venue.timezone)
             # Process valid items for this venue chronologically (tie-broken by seq, original index)
             sorted_items = sorted(
@@ -318,7 +371,9 @@ async def ingest_batch_events(
             venue_live_updated = False
             late_same_day_net_delta = 0
             has_late_same_day = False
-            prev_day_count = 0
+            venue_same_day_in_order = 0
+            venue_same_day_late = 0
+            prev_day_counts_by_reset_date: dict[date, int] = defaultdict(int)
 
             for _orig_idx, item in sorted_items:
                 is_prev_day = item.event_ts < bday_start
@@ -351,34 +406,57 @@ async def ingest_batch_events(
                 touched_buckets.add((venue_id, floor_5min(item.event_ts)))
 
                 if is_prev_day:
-                    prev_day_count += 1
+                    reset_target_date = _reset_log_date_for_prev_day_event(
+                        item.event_ts, venue_tz
+                    )
+                    prev_day_counts_by_reset_date[reset_target_date] += 1
                     continue
 
                 delta = _direction_delta(item.direction)
-                state.raw_occupancy += delta
                 venue_live_updated = True
 
                 if not is_late:
+                    state.raw_occupancy += delta
                     state.last_event_ts = item.event_ts
                     hook.on_in_order_event(state, delta)
+                    venue_same_day_in_order += 1
                 else:
+                    # Hold late same-day net delta aside until all in-order Kalman updates
+                    # finish with R, then apply once with R_late at batch end.
                     has_late_same_day = True
                     late_same_day_net_delta += delta
+                    venue_same_day_late += 1
 
             if has_late_same_day:
+                state.raw_occupancy += late_same_day_net_delta
                 hook.on_late_same_day_batch_end(state, late_same_day_net_delta)
 
             if venue_live_updated:
                 state.version += 1
                 state.updated_at = now_utc
                 affected_venues.append(venue_id)
+                venue_cause: WsDeltaCause = (
+                    "backfill"
+                    if venue_same_day_in_order == 0 and venue_same_day_late > 0
+                    else "batch"
+                )
+                delta_snapshots.append(
+                    (VenueDeltaSnapshot.from_models(venue, state), venue_cause)
+                )
+            elif rolled_over:
+                affected_venues.append(venue_id)
+                delta_snapshots.append(
+                    (VenueDeltaSnapshot.from_models(venue, state), "midnight_reset")
+                )
 
-            if prev_day_count > 0:
-                await live_state_repo.increment_late_events_after_reset(
+            for reset_date in sorted(prev_day_counts_by_reset_date):
+                await reset_log_repo.increment_late_events_after_reset(
                     session,
                     venue_id=venue_id,
-                    business_date=state.business_date,
-                    delta=prev_day_count,
+                    business_date=reset_date,
+                    delta=prev_day_counts_by_reset_date[reset_date],
+                    now_utc=now_utc,
+                    default_variance=settings.kalman_p0,
                 )
 
         if touched_buckets:
@@ -399,4 +477,5 @@ async def ingest_batch_events(
         ),
         affected_venue_ids=tuple(affected_venues),
         cause=cause,
+        delta_snapshots=tuple(delta_snapshots),
     )

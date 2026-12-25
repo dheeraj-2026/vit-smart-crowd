@@ -20,6 +20,7 @@ from app.core.config import Settings, get_settings
 from app.db.session import get_session
 from app.main import create_app
 from app.models.live_state import VenueLiveState
+from app.services.broadcaster import LiveBroadcaster, VenueDeltaSnapshot
 
 
 def _make_ws_app(
@@ -101,6 +102,7 @@ async def test_ws_snapshot_delta_latency_and_coalescing(
         assert delta1["is_simulated"] is False
         assert delta1["raw_occupancy"] == 1
         assert delta1["kalman_occupancy"] > 0.0
+        assert delta1["version"] == 1
 
         # 3. Multi-event batch for the same venue coalesces to ONE delta
         batch_req_id = "req-ws-batch-002"
@@ -138,6 +140,7 @@ async def test_ws_snapshot_delta_latency_and_coalescing(
         assert delta2["cause"] == "batch"
         assert delta2["request_id"] == batch_req_id
         assert delta2["raw_occupancy"] == 3
+        assert delta2["version"] == 2
 
         # 4. Previous-day-only backfill must NOT publish any WS delta
         prev_day_ts = now - timedelta(hours=24)
@@ -206,3 +209,61 @@ async def test_ws_heartbeat_and_client_ping(
         assert heartbeat["type"] == "heartbeat"
         assert heartbeat["seq"] == snapshot["seq"]
         assert "server_ts" in heartbeat
+
+
+def test_broadcaster_drops_stale_out_of_order_versions_per_venue(
+    frozen_clock: FrozenClock,
+) -> None:
+    """C2: Broadcaster enforces per-venue version monotonicity and drops stale deltas."""
+    broadcaster = LiveBroadcaster()
+    queue = broadcaster.subscribe()
+    now = frozen_clock.now_utc()
+
+    snap_v6 = VenueDeltaSnapshot(
+        venue_id="demo_doorway",
+        is_simulated=False,
+        capacity=50,
+        raw_occupancy=6,
+        kalman_occupancy=5.8,
+        kalman_variance_p=1.2,
+        last_event_ts=now,
+        version=6,
+    )
+    snap_v5_stale = VenueDeltaSnapshot(
+        venue_id="demo_doorway",
+        is_simulated=False,
+        capacity=50,
+        raw_occupancy=5,
+        kalman_occupancy=4.9,
+        kalman_variance_p=1.25,
+        last_event_ts=now - timedelta(seconds=1),
+        version=5,
+    )
+    snap_v7 = VenueDeltaSnapshot(
+        venue_id="demo_doorway",
+        is_simulated=False,
+        capacity=50,
+        raw_occupancy=7,
+        kalman_occupancy=6.7,
+        kalman_variance_p=1.18,
+        last_event_ts=now + timedelta(seconds=1),
+        version=7,
+    )
+
+    msg6 = broadcaster.publish_snapshot(snap_v6, cause="event", server_ts=now)
+    assert msg6 is not None
+    assert msg6.seq == 1
+    assert msg6.version == 6
+
+    # Stale lower version and duplicate equal version are both dropped without bumping seq
+    assert broadcaster.publish_snapshot(snap_v5_stale, cause="event", server_ts=now) is None
+    assert broadcaster.publish_snapshot(snap_v6, cause="event", server_ts=now) is None
+    assert broadcaster.current_seq == 1
+    assert broadcaster.last_published_version("demo_doorway") == 6
+
+    # Strictly newer version publishes cleanly with next monotonic seq
+    msg7 = broadcaster.publish_snapshot(snap_v7, cause="event", server_ts=now)
+    assert msg7 is not None
+    assert msg7.seq == 2
+    assert msg7.version == 7
+    assert queue.qsize() == 2

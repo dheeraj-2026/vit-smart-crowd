@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from httpx import AsyncClient
@@ -180,3 +180,55 @@ async def test_simulator_key_allows_simulated_venues_and_blocks_hardware_venue(
             ),
         )
         assert resp.status_code == 202
+
+
+@pytest.mark.asyncio
+async def test_last_used_at_update_is_throttled_for_60_seconds(
+    client: AsyncClient,
+    frozen_clock: FrozenClock,
+    simulator_api_key: str,
+    db_session: AsyncSession,
+) -> None:
+    """M1: Repeated requests within 60s skip touching last_used_at to avoid row-lock contention."""
+    t0 = frozen_clock.now_utc()
+    headers = {"X-API-Key": simulator_api_key}
+
+    r1 = await client.post(
+        "/api/v1/events",
+        headers=headers,
+        json=_event_payload(venue_id="mess", device_id="sim-mess", source="simulator", event_ts=t0),
+    )
+    assert r1.status_code == 202
+
+    api_client = (
+        await db_session.execute(
+            select(ApiClient).where(ApiClient.key_hash == hash_api_key(simulator_api_key))
+        )
+    ).scalar_one()
+    assert api_client.last_used_at == t0
+
+    # 30s later: within throttle window -> last_used_at stays at t0
+    t1 = t0 + timedelta(seconds=30)
+    frozen_clock.set(t1)
+    r2 = await client.post(
+        "/api/v1/events",
+        headers=headers,
+        json=_event_payload(venue_id="gym", device_id="sim-gym", source="simulator", event_ts=t1),
+    )
+    assert r2.status_code == 202
+    await db_session.refresh(api_client)
+    assert api_client.last_used_at == t0
+
+    # 61s after t0: past throttle window -> last_used_at updates to t2
+    t2 = t0 + timedelta(seconds=61)
+    frozen_clock.set(t2)
+    r3 = await client.post(
+        "/api/v1/events",
+        headers=headers,
+        json=_event_payload(
+            venue_id="foodys", device_id="sim-foodys", source="simulator", event_ts=t2
+        ),
+    )
+    assert r3.status_code == 202
+    await db_session.refresh(api_client)
+    assert api_client.last_used_at == t2

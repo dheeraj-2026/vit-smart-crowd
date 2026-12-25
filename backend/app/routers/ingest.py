@@ -48,14 +48,15 @@ async def ingest_single_event(
         settings=settings,
         request_id=x_request_id,
     )
-    if outcome.affected_venue_ids:
-        await broadcaster.publish_affected_venues(
-            session,
-            outcome.affected_venue_ids,
-            cause=outcome.cause,
-            server_ts=clock.now_utc(),
-            request_id=x_request_id,
-        )
+    if outcome.delta_snapshots:
+        server_ts = clock.now_utc()
+        for snapshot, delta_cause in outcome.delta_snapshots:
+            broadcaster.publish_snapshot(
+                snapshot,
+                cause=delta_cause,
+                server_ts=server_ts,
+                request_id=None if delta_cause == "midnight_reset" else x_request_id,
+            )
     response.status_code = (
         status.HTTP_200_OK if outcome.is_duplicate else status.HTTP_202_ACCEPTED
     )
@@ -94,12 +95,13 @@ async def ingest_batch_events(
         settings=settings,
         request_id=x_request_id,
     )
-    if outcome.affected_venue_ids:
-        await broadcaster.publish_affected_venues(
-            session,
-            outcome.affected_venue_ids,
-            cause=outcome.cause,
-            server_ts=clock.now_utc(),
-            request_id=x_request_id,
-        )
+    if outcome.delta_snapshots:
+        server_ts = clock.now_utc()
+        for snapshot, delta_cause in outcome.delta_snapshots:
+            broadcaster.publish_snapshot(
+                snapshot,
+                cause=delta_cause,
+                server_ts=server_ts,
+                request_id=None if delta_cause == "midnight_reset" else x_request_id,
+            )
     return outcome.response

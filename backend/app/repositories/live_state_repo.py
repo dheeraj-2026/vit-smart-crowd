@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from datetime import date
+from datetime import date, datetime
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.daily_reset_log import DailyResetLog
 from app.models.live_state import VenueLiveState
 from app.models.venue import Venue
+from app.repositories import reset_log_repo
 
 
 async def get_active_venues_by_ids(
@@ -86,22 +86,15 @@ async def increment_late_events_after_reset(
     venue_id: str,
     business_date: date,
     delta: int = 1,
+    now_utc: datetime | None = None,
+    default_variance: float = 4.0,
 ) -> int:
-    """Increment daily_reset_log.late_events_after_reset if a reset row exists for the day.
-
-    Returns the number of updated rows (0 if no reset log exists for that business_date).
-    """
-    if delta <= 0:
-        return 0
-    stmt = (
-        update(DailyResetLog)
-        .where(
-            DailyResetLog.venue_id == venue_id,
-            DailyResetLog.business_date == business_date,
-        )
-        .values(late_events_after_reset=DailyResetLog.late_events_after_reset + delta)
+    """Delegate late-event reset counter increment to reset_log_repo (upsert-safe)."""
+    return await reset_log_repo.increment_late_events_after_reset(
+        session,
+        venue_id=venue_id,
+        business_date=business_date,
+        delta=delta,
+        now_utc=now_utc,
+        default_variance=default_variance,
     )
-    result = await session.execute(stmt)
-    if isinstance(result, CursorResult):
-        return int(result.rowcount or 0)
-    return 0

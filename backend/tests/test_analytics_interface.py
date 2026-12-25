@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import sys
+import time
 import types
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.clock import FrozenClock
-from app.core.config import Settings
+from app.core.clock import FrozenClock, get_clock
+from app.core.config import Settings, get_settings
+from app.db.session import get_session
 from app.main import create_app
 from app.services.analytics_interface import (
     DEFAULT_FORECAST_HORIZON_BUCKETS,
@@ -365,3 +368,119 @@ async def test_get_rollup_history_fill_gaps_and_cumulative_occupancy(
             start,
             datetime(2026, 12, 25, 14, 20, 0),
         )
+
+
+@pytest.mark.asyncio
+async def test_slow_blocking_analytics_provider_times_out_without_blocking_event_loop(
+    test_settings: Settings,
+    db_session: AsyncSession,
+    frozen_clock: FrozenClock,
+) -> None:
+    """C3: Slow CPU/blocking providers run in threads, time out cleanly, and don't freeze loop."""
+
+    class _SlowWaitEstimator:
+        def estimate_wait_minutes(
+            self, venue: VenueParams, lam_per_min: float, occupancy: float
+        ) -> float | None:
+            del venue, lam_per_min, occupancy
+            time.sleep(0.35)
+            return 99.0
+
+    class _SlowForecaster:
+        def forecast(
+            self, venue: VenueParams, history: Sequence[RollupRow], horizon_buckets: int
+        ) -> list[ForecastPoint]:
+            del venue, history, horizon_buckets
+            time.sleep(0.35)
+            return []
+
+    register_provider(wait=_SlowWaitEstimator(), forecaster=_SlowForecaster())
+
+    tight_settings = test_settings.model_copy(update={"analytics_timeout_ms": 60})
+    app = create_app(tight_settings, clock=frozen_clock)
+
+    async def _override_session() -> AsyncIterator[AsyncSession]:
+        yield db_session
+
+    app.dependency_overrides[get_session] = _override_session
+    app.dependency_overrides[get_clock] = lambda: frozen_clock
+    app.dependency_overrides[get_settings] = lambda: tight_settings
+
+    # Verify the asyncio event loop keeps ticking smoothly while slow providers run in threads
+    ticks = 0
+    stop_ticking = asyncio.Event()
+
+    async def _ticker() -> None:
+        nonlocal ticks
+        while not stop_ticking.is_set():
+            ticks += 1
+            await asyncio.sleep(0.01)
+
+    ticker_task = asyncio.create_task(_ticker())
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as ac:
+            t0 = time.perf_counter()
+            resp = await ac.get("/api/v1/venues/live")
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    finally:
+        stop_ticking.set()
+        await ticker_task
+        app.dependency_overrides.clear()
+
+    assert resp.status_code == 200
+    for venue in resp.json()["venues"]:
+        assert venue["analytics"]["est_wait_minutes"] is None
+        assert venue["analytics"]["forecast"] is None
+    # Concurrent across all 5 venues: finishes well below 5 * 350ms and loop kept ticking
+    assert elapsed_ms < 500.0
+    assert ticks >= 2
+
+
+@pytest.mark.asyncio
+async def test_analytics_provider_outputs_cached_per_5min_bucket_and_invalidated_on_reregister(
+    client: AsyncClient,
+    frozen_clock: FrozenClock,
+) -> None:
+    """C3: Provider outputs cache per (venue_id, 5min_bucket) and clear on re-registration."""
+    wait_est = _DummyWaitEstimator()
+    forecaster = _DummyForecaster()
+    forecast_call_count = 0
+    orig_forecast = forecaster.forecast
+
+    def _counting_forecast(
+        venue: VenueParams, history: Sequence[RollupRow], horizon_buckets: int
+    ) -> list[ForecastPoint]:
+        nonlocal forecast_call_count
+        forecast_call_count += 1
+        return orig_forecast(venue, history, horizon_buckets)
+
+    forecaster.forecast = _counting_forecast  # type: ignore[method-assign]
+    register_provider(wait=wait_est, forecaster=forecaster)
+
+    # First call populates cache for all 5 venues
+    r1 = await client.get("/api/v1/venues/live")
+    assert r1.status_code == 200
+    assert len(wait_est.calls) == 5
+    assert forecast_call_count == 5
+
+    # Second call in the same 5-minute bucket hits cache (zero extra provider invocations)
+    frozen_clock.set(frozen_clock.now_utc() + timedelta(minutes=2))
+    r2 = await client.get("/api/v1/venues/live")
+    assert r2.status_code == 200
+    assert len(wait_est.calls) == 5
+    assert forecast_call_count == 5
+
+    # Advancing into the next 5-minute bucket recomputes for all 5 venues
+    frozen_clock.set(frozen_clock.now_utc() + timedelta(minutes=5))
+    r3 = await client.get("/api/v1/venues/live")
+    assert r3.status_code == 200
+    assert len(wait_est.calls) == 10
+    assert forecast_call_count == 10
+
+    # Re-registering providers invalidates the cache immediately even within the same bucket
+    wait_est_2 = _DummyWaitEstimator()
+    register_provider(wait=wait_est_2, forecaster=forecaster)
+    r4 = await client.get("/api/v1/venues/live")
+    assert r4.status_code == 200
+    assert len(wait_est_2.calls) == 5
+    assert forecast_call_count == 15

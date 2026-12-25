@@ -39,6 +39,7 @@ class LiveVenueItem(BaseModel):
     occupancy_display: int
     utilization: float
     status: VenueStatus
+    version: int
     last_event_ts: datetime | None
     updated_at: datetime
     analytics: VenueAnalytics

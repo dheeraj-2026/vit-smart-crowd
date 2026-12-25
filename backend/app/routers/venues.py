@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.clock import Clock, get_clock
+from app.core.config import Settings, get_settings
 from app.db.session import get_session
 from app.repositories import live_state_repo
 from app.schemas.live import LiveVenuesResponse, VenueRollupsResponse
@@ -36,6 +37,7 @@ def _require_aware_utc(value: datetime, field_name: str) -> datetime:
 async def get_live_venues(
     session: Annotated[AsyncSession, Depends(get_session)],
     clock: Annotated[Clock, Depends(get_clock)],
+    settings: Annotated[Settings, Depends(get_settings)],
     broadcaster: Annotated[LiveBroadcaster, Depends(get_broadcaster)],
 ) -> LiveVenuesResponse:
     """Return live occupancy snapshots for all active venues plus current ws_seq."""
@@ -43,6 +45,7 @@ async def get_live_venues(
         session,
         now_utc=clock.now_utc(),
         ws_seq=broadcaster.current_seq,
+        analytics_timeout_ms=settings.analytics_timeout_ms,
     )
 
 

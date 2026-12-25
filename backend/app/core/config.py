@@ -47,6 +47,7 @@ class Settings(BaseSettings):
 
     ws_heartbeat_seconds: int = Field(default=15, ge=1)
     analytics_provider: str = Field(default="")
+    analytics_timeout_ms: int = Field(default=250, ge=1)
 
     @field_validator("cors_origins", mode="before")
     @classmethod

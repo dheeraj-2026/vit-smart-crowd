@@ -124,10 +124,11 @@ Envelope errors return `422`; batches with `> 500` events return `413 Payload To
 
 ### 3.3 Out-of-Order & Replay Semantics
 
-- Events are locked per venue (`SELECT ... FROM venue_live_state FOR UPDATE` in ascending `venue_id` order) **before** inserting into `raw_crossing_events`, so `is_late` is immutable on insert.
+- Events are locked per venue (`SELECT ... FROM venue_live_state FOR UPDATE ORDER BY venue_id ASC`) **before** inserting into `raw_crossing_events`, so `is_late` is immutable on insert.
+- **Automatic midnight rollover guard:** If a venue's `business_date < today_local` when ingestion acquires the venue lock (e.g., if the background midnight scheduler is delayed or retrying), ingestion atomically performs the rollover under the same lock—logging drift into `daily_reset_log`, recomputing `raw_occupancy` and `last_event_ts` from any events at or after local midnight (`00:00:00+05:30`), and advancing `business_date`.
 - **In-order (`event_ts >= last_event_ts` and same business day):** Updates `raw_occupancy` (`±1`), runs one 1D Kalman predict/update step (`kalman_occupancy` clamped `>= 0`), advances `last_event_ts`.
-- **Late, same business day (`business_day_start <= event_ts < last_event_ts`):** Updates `raw_occupancy` (`±1`, commutative). Does **not** rewind Kalman or regress `last_event_ts`; applies one Kalman correction step at batch end with higher measurement noise (`R * KALMAN_LATE_R_MULTIPLIER`).
-- **Previous business day (`event_ts < business_day_start`):** Stored in `raw_crossing_events` and recomputed into `venue_5min_rollups`, leaves live state untouched, increments `daily_reset_log.late_events_after_reset`.
+- **Late, same business day (`business_day_start <= event_ts < last_event_ts`):** Updates `raw_occupancy` (`±1`, commutative). Does **not** rewind Kalman or regress `last_event_ts`. In mixed batches, the late net delta is held aside until all in-order Kalman steps complete with `R`, then applied once at batch end with higher measurement noise (`R * KALMAN_LATE_R_MULTIPLIER`).
+- **Previous business day (`event_ts < business_day_start`):** Stored in `raw_crossing_events` and recomputed into `venue_5min_rollups`, leaves live state untouched, and atomically increments `daily_reset_log.late_events_after_reset` for the reset closing that event's local business date (`event_local_date + 1 day`), upserting safely if no reset row exists yet.
 - **5-Minute Rollups:** Every touched `(venue_id, floor_5min(event_ts))` bucket is deterministically re-aggregated from `raw_crossing_events`.
 
 ---
@@ -153,6 +154,7 @@ Envelope errors return `422`; batches with `> 500` events return `413 Payload To
       "occupancy_display": 12,
       "utilization": 0.24,
       "status": "low",
+      "version": 12,
       "last_event_ts": "2026-12-25T14:27:22.123Z",
       "updated_at": "2026-12-25T14:27:22.410Z",
       "analytics": {
@@ -169,7 +171,8 @@ Envelope errors return `422`; batches with `> 500` events return `413 Payload To
   - `< 0.8` → `"moderate"`
   - `< 1.0` → `"high"`
   - `>= 1.0` → `"full"`
-- `raw_occupancy` is **unclamped** (negative values signal sensor drift). `kalman_occupancy` is **clamped `>= 0`**. `occupancy_display = round(kalman_occupancy)`.
+- `raw_occupancy` is **unclamped** (negative values signal sensor drift). `kalman_occupancy` is **clamped `>= 0`**. `occupancy_display = floor(kalman_occupancy + 0.5)` (half-up rounding matching JavaScript `Math.round`).
+- `version` is a per-venue monotonically increasing state version (`int`) used for WebSocket delta ordering and deduplication.
 
 ### 4.2 Historical 5-Minute Rollups — `GET /api/v1/venues/{venue_id}/rollups`
 
@@ -234,11 +237,14 @@ On connect, the server immediately sends a `snapshot` message, then streams `del
      "occupancy_display": 13,
      "utilization": 0.26,
      "status": "low",
+     "version": 13,
      "last_event_ts": "2026-12-25T14:27:22.123Z"
    }
    ```
    `cause`: `"event" | "batch" | "backfill" | "midnight_reset"`.  
-   If a client detects a gap in `seq`, it should resync via `GET /api/v1/venues/live`.
+   - **Single-worker deployment requirement:** The in-process WebSocket broadcaster and monotonic `seq` counter require a single Uvicorn worker (`--workers 1`).
+   - **Per-venue version ordering:** Each `delta` carries the venue's monotonically increasing `version` captured inside the DB transaction. The server drops stale out-of-order deltas (`version <= last_published_version`); clients should likewise ignore any `delta` whose `version <=` the last applied `version` for that `venue_id`.
+   - **Resync rule:** If a client detects a gap in `seq` **or** `seq` going backwards (e.g., after a server restart resets `seq` to `0`), it must resync via `GET /api/v1/venues/live`.
 3. **`heartbeat`** (every 15 s):
    ```json
    { "type": "heartbeat", "seq": 48212, "server_ts": "2026-12-25T14:27:37.431Z" }
@@ -294,6 +300,9 @@ class Forecaster(Protocol):
 ```
 
 - **Plugging in without editing routes:** Set `ANALYTICS_PROVIDER="your_module:register"` in `.env`. On app startup, the backend calls `register()`, which invokes `register_provider(wait=..., forecaster=...)`.
-- **Fault isolation:** Any exception raised inside a provider is logged and safely degrades that field to `null` in `GET /api/v1/venues/live` and `WS /ws/live` snapshots.
+- **Non-blocking execution & timeout budget:** Both `estimate_wait_minutes` and `forecast` execute off the asyncio event loop via `asyncio.to_thread` with a configurable per-call timeout budget (`ANALYTICS_TIMEOUT_MS`, default `250` ms). Exceeding the budget logs a warning and degrades that field cleanly to `null`.
+- **Caching:** Successful provider outputs are cached per `(venue_id, current_5min_bucket)` and automatically invalidated whenever providers are re-registered or cleared.
+- **Strict no-DB-I/O rule:** Provider callbacks run in worker threads and **must be pure CPU / in-memory computation**. Providers must **not** touch SQLAlchemy `AsyncSession`s or perform blocking DB/network I/O; 5-minute rollup history is pre-fetched by the backend and passed in `history`.
+- **Fault isolation:** Any exception or timeout raised inside a provider is logged and safely degrades that field to `null` in `GET /api/v1/venues/live` and `WS /ws/live` snapshots.
 - **Forecast serialization & horizon:** When a `Forecaster` is registered, the backend passes the last 24 hours of gap-filled `RollupRow` history and `horizon_buckets=12` (60 minutes). Each `ForecastPoint` serializes in `analytics.forecast[]` as `{"bucket_start": "<RFC3339 UTC>", "predicted_occupancy": <float>, "predicted_wait_minutes": <float | null>}`.
 - **Historical query helper:** `await get_rollup_history(session, venue_id, start, end, fill_gaps=True) -> list[RollupRow]`.

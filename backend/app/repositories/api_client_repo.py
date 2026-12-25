@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.api_client import ApiClient
@@ -19,14 +19,25 @@ async def get_by_key_hash(session: AsyncSession, key_hash: str) -> ApiClient | N
 
 
 async def touch_last_used(
-    session: AsyncSession, client_id: uuid.UUID, used_at: datetime
+    session: AsyncSession,
+    client_id: uuid.UUID,
+    used_at: datetime,
+    *,
+    min_interval: timedelta | None = None,
 ) -> None:
-    """Record the latest authentication timestamp for an API client."""
-    stmt = (
-        update(ApiClient)
-        .where(ApiClient.id == client_id)
-        .values(last_used_at=used_at)
-    )
+    """Record the latest authentication timestamp for an API client.
+
+    When ``min_interval`` is provided, the UPDATE only executes if ``last_used_at``
+    is NULL or at least ``min_interval`` older than ``used_at``, preventing lock
+    contention when multiple simulated venues share one API key.
+    """
+    conditions = [ApiClient.id == client_id]
+    if min_interval is not None:
+        cutoff = used_at - min_interval
+        conditions.append(
+            or_(ApiClient.last_used_at.is_(None), ApiClient.last_used_at <= cutoff)
+        )
+    stmt = update(ApiClient).where(*conditions).values(last_used_at=used_at)
     await session.execute(stmt)
 
 

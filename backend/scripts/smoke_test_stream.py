@@ -29,12 +29,15 @@ import uuid
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import httpx
 import websockets
+from sqlalchemy import select, update
 
 # Allow running directly via `python scripts/smoke_test_stream.py` from backend/
 BACKEND_ROOT = Path(__file__).resolve().parent.parent
@@ -43,6 +46,7 @@ if str(BACKEND_ROOT) not in sys.path:
 
 from app.core.security import generate_api_key, hash_api_key  # noqa: E402
 from app.db.session import create_engine, create_session_factory  # noqa: E402
+from app.models.api_client import ApiClient  # noqa: E402
 from app.repositories.api_client_repo import create_api_client  # noqa: E402
 from app.services.rollup_service import floor_5min  # noqa: E402
 
@@ -70,6 +74,7 @@ class SmokeMetrics:
 
     sent_ts_by_req_id: dict[str, float] = field(default_factory=dict)
     ws_latencies_ms: list[float] = field(default_factory=list)
+    ws_latency_samples: list[tuple[str, float]] = field(default_factory=list)
     ws_received_req_ids: set[str] = field(default_factory=set)
     ws_deltas_total: int = 0
     ws_last_seq: int = -1
@@ -151,13 +156,31 @@ async def _provision_keys(
         async with session_factory() as session:
             if not hardware_key:
                 hardware_key = generate_api_key(prefix="hw_smoke")
-                await create_api_client(
-                    session,
-                    key_hash=hash_api_key(hardware_key),
-                    source="hardware",
-                    device_id=HARDWARE_DEVICE,
-                    venue_id=HARDWARE_VENUE,
-                )
+                new_hash = hash_api_key(hardware_key)
+                existing_hw = (
+                    await session.execute(
+                        select(ApiClient).where(ApiClient.device_id == HARDWARE_DEVICE)
+                    )
+                ).scalar_one_or_none()
+                if existing_hw is not None:
+                    await session.execute(
+                        update(ApiClient)
+                        .where(ApiClient.id == existing_hw.id)
+                        .values(
+                            key_hash=new_hash,
+                            source="hardware",
+                            venue_id=HARDWARE_VENUE,
+                            is_active=True,
+                        )
+                    )
+                else:
+                    await create_api_client(
+                        session,
+                        key_hash=new_hash,
+                        source="hardware",
+                        device_id=HARDWARE_DEVICE,
+                        venue_id=HARDWARE_VENUE,
+                    )
             if not simulator_key:
                 simulator_key = generate_api_key(prefix="sim_smoke")
                 await create_api_client(
@@ -230,6 +253,42 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
             return 1
         print("[smoke] /health/ready -> 200 OK")
 
+        # 1b. IST midnight boundary check (batch backfill offsets go up to -7 minutes)
+        ist_tz = ZoneInfo("Asia/Kolkata")
+        now_ist = datetime.now(UTC).astimezone(ist_tz)
+        ist_day_start_utc = datetime.combine(now_ist.date(), dt_time.min, tzinfo=ist_tz).astimezone(
+            UTC
+        )
+        near_ist_midnight = (datetime.now(UTC) - ist_day_start_utc) < timedelta(minutes=8)
+        if near_ist_midnight:
+            print(
+                "[WARN] Running within 8 minutes after IST midnight; clamping batch backfill "
+                "timestamps to current IST business day to avoid previous-day classification."
+            )
+
+        # 1c. 1-event warm-up before baseline/latency measurement to prime DB pool & statements
+        warmup_resp = await client.post(
+            "/api/v1/events",
+            json={
+                "event_id": str(uuid.uuid4()),
+                "venue_id": HARDWARE_VENUE,
+                "device_id": HARDWARE_DEVICE,
+                "source": "hardware",
+                "direction": "IN",
+                "event_ts": datetime.now(UTC).isoformat(),
+                "seq": 0,
+                "buffered": False,
+            },
+            headers={"X-API-Key": hw_key, "X-Request-ID": f"smoke-warmup-{uuid.uuid4().hex[:8]}"},
+        )
+        if warmup_resp.status_code != 202:
+            print(
+                f"[FAIL] Warm-up POST /api/v1/events returned "
+                f"{warmup_resp.status_code}: {warmup_resp.text}"
+            )
+            return 1
+        print("[smoke] 1-event warm-up complete")
+
         # 2. Baseline live state and rollups (so repeated runs against persistent DB stay exact)
         test_start_utc = datetime.now(UTC)
         rollup_window_start = floor_5min(test_start_utc - timedelta(minutes=15))
@@ -288,6 +347,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                         if isinstance(req_id, str) and req_id in metrics.sent_ts_by_req_id:
                             latency_ms = (recv_ts - metrics.sent_ts_by_req_id[req_id]) * 1000.0
                             metrics.ws_latencies_ms.append(latency_ms)
+                            metrics.ws_latency_samples.append((req_id, latency_ms))
                             metrics.ws_received_req_ids.add(req_id)
                             if sending_done and len(metrics.ws_received_req_ids) >= len(
                                 expected_req_ids
@@ -391,6 +451,13 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                 hw_prior = next(e for e in unique_events if e.venue_id == HARDWARE_VENUE)
                 sim_prior = next(e for e in unique_events if e.venue_id == "mess")
 
+                def _same_ist_day_late_ts(minutes_ago: int) -> datetime:
+                    candidate = now_utc - timedelta(minutes=minutes_ago)
+                    if candidate < ist_day_start_utc:
+                        # Clamp inside current IST day while staying earlier than latest live event
+                        return ist_day_start_utc + timedelta(seconds=max(1, 10 - minutes_ago))
+                    return candidate
+
                 # Hardware batch: 3 out-of-order new events + 1 replay of prior + 1 intra-batch dup
                 hw_new_1 = SentEventRecord(
                     event_id=str(uuid.uuid4()),
@@ -398,7 +465,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     device_id=HARDWARE_DEVICE,
                     source="hardware",
                     direction="IN",
-                    event_ts=now_utc - timedelta(minutes=2),
+                    event_ts=_same_ist_day_late_ts(2),
                 )
                 hw_new_2 = SentEventRecord(
                     event_id=str(uuid.uuid4()),
@@ -406,7 +473,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     device_id=HARDWARE_DEVICE,
                     source="hardware",
                     direction="IN",
-                    event_ts=now_utc - timedelta(minutes=7),
+                    event_ts=_same_ist_day_late_ts(7),
                 )
                 hw_new_3 = SentEventRecord(
                     event_id=str(uuid.uuid4()),
@@ -414,7 +481,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     device_id=HARDWARE_DEVICE,
                     source="hardware",
                     direction="OUT",
-                    event_ts=now_utc - timedelta(minutes=4),
+                    event_ts=_same_ist_day_late_ts(4),
                 )
                 hw_batch_events = [
                     hw_new_1,
@@ -475,7 +542,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     device_id="sim-mess",
                     source="simulator",
                     direction="IN",
-                    event_ts=now_utc - timedelta(minutes=6),
+                    event_ts=_same_ist_day_late_ts(6),
                 )
                 sim_new_2 = SentEventRecord(
                     event_id=str(uuid.uuid4()),
@@ -483,7 +550,7 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
                     device_id="sim-mess",
                     source="simulator",
                     direction="OUT",
-                    event_ts=now_utc - timedelta(minutes=3),
+                    event_ts=_same_ist_day_late_ts(3),
                 )
                 sim_batch_req_id = f"smoke-batch-sim-{uuid.uuid4().hex[:8]}"
                 metrics.sent_ts_by_req_id[sim_batch_req_id] = time.perf_counter()
@@ -639,6 +706,12 @@ async def run_smoke_test(args: argparse.Namespace) -> int:
             f"WS Latency (ms)   : p50={p50_ms:.2f} | p95={p95_ms:.2f} | "
             f"max={max_ms:.2f} (limit < {max_latency_ms:.0f})"
         )
+        slowest_top3 = sorted(
+            metrics.ws_latency_samples, key=lambda item: item[1], reverse=True
+        )[:3]
+        if slowest_top3:
+            slowest_fmt = ", ".join(f"{rid}={lat:.2f}ms" for rid, lat in slowest_top3)
+            print(f"Top 3 Slowest WS  : {slowest_fmt}")
         print(
             f"Events Accepted   : live={metrics.live_accepted} + batch={metrics.batch_accepted} "
             f"(unique={len(unique_events)})"

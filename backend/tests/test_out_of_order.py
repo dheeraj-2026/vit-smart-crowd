@@ -251,3 +251,56 @@ async def test_batch_mixed_in_order_late_same_day_and_prev_day(
     # anchor (+1) + in_order (+1) + late_same_day (-1) = 1; prev_day does not touch live state
     assert state.raw_occupancy == 1
     assert state.last_event_ts == t_in_order
+
+
+@pytest.mark.asyncio
+async def test_multiday_backfill_targets_event_reset_date_and_upserts_missing_reset_log(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    frozen_clock: FrozenClock,
+    test_settings: Settings,
+    hardware_api_key: str,
+) -> None:
+    """Previous-day event from 2 days ago increments that day's reset log (upserting if missing)."""
+    now = frozen_clock.now_utc()  # 2026-12-25 20:00 IST
+    today_ist = frozen_clock.today_local(test_settings.tz)  # 2026-12-25
+    two_days_ago_ts = now - timedelta(hours=48)  # 2026-12-23 20:00 IST -> closed by 2026-12-24
+    expected_reset_date = today_ist - timedelta(days=1)  # 2026-12-24
+
+    resp = await client.post(
+        "/api/v1/events",
+        headers={"X-API-Key": hardware_api_key},
+        json={
+            "event_id": str(uuid.uuid4()),
+            "venue_id": "demo_doorway",
+            "device_id": "esp32-door-01",
+            "source": "hardware",
+            "direction": "IN",
+            "event_ts": two_days_ago_ts.isoformat(),
+            "buffered": True,
+        },
+    )
+    assert resp.status_code == 202
+    assert resp.json()["late"] is True
+
+    # Reset log for 2026-12-24 was safely upserted with late_events_after_reset == 1
+    log_prev = (
+        await db_session.execute(
+            select(DailyResetLog).where(
+                DailyResetLog.venue_id == "demo_doorway",
+                DailyResetLog.business_date == expected_reset_date,
+            )
+        )
+    ).scalar_one()
+    assert log_prev.late_events_after_reset == 1
+
+    # Today's reset log (2026-12-25) was NOT polluted
+    log_today = (
+        await db_session.execute(
+            select(DailyResetLog).where(
+                DailyResetLog.venue_id == "demo_doorway",
+                DailyResetLog.business_date == today_ist,
+            )
+        )
+    ).scalar_one_or_none()
+    assert log_today is None

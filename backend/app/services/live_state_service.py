@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,8 +26,12 @@ from app.schemas.live import (
 from app.services.analytics_interface import (
     DEFAULT_FORECAST_HISTORY_HOURS,
     DEFAULT_FORECAST_HORIZON_BUCKETS,
+    Forecaster,
+    RollupRow,
     VenueParams,
+    WaitTimeEstimator,
     get_forecaster,
+    get_provider_generation,
     get_rollup_history,
     get_wait_estimator,
 )
@@ -32,6 +39,40 @@ from app.services.kalman import KalmanFilter1D, KalmanState
 from app.services.rollup_service import floor_5min
 
 logger = logging.getLogger(__name__)
+
+DEFAULT_ANALYTICS_TIMEOUT_MS = 250
+_MAX_ANALYTICS_CACHE_ENTRIES = 256
+
+_cache_generation: int = -1
+_wait_cache: dict[tuple[str, datetime], float | None] = {}
+_forecast_cache: dict[tuple[str, datetime], list[ForecastPointSchema] | None] = {}
+
+
+def clear_analytics_cache() -> None:
+    """Clear cached analytics outputs."""
+    _wait_cache.clear()
+    _forecast_cache.clear()
+
+
+def _sync_analytics_cache() -> None:
+    """Invalidate cached outputs whenever analytics providers are re-registered or cleared."""
+    global _cache_generation
+    gen = get_provider_generation()
+    if gen != _cache_generation:
+        clear_analytics_cache()
+        _cache_generation = gen
+
+
+def _prune_cache_if_needed[CacheVal](
+    cache: dict[tuple[str, datetime], CacheVal],
+    *,
+    keep_bucket: datetime,
+) -> None:
+    if len(cache) <= _MAX_ANALYTICS_CACHE_ENTRIES:
+        return
+    stale_keys = [key for key in cache if key[1] != keep_bucket]
+    for key in stale_keys:
+        cache.pop(key, None)
 
 
 def classify_status(utilization: float) -> VenueStatus:
@@ -49,9 +90,12 @@ def compute_display_metrics(
     kalman_occupancy: float,
     capacity: int,
 ) -> tuple[int, float, VenueStatus]:
-    """Compute (occupancy_display, utilization, status) from Kalman occupancy and capacity."""
+    """Compute (occupancy_display, utilization, status) from Kalman occupancy and capacity.
+
+    Uses half-up rounding (``math.floor(x + 0.5)``) to match JavaScript ``Math.round``.
+    """
     clamped = max(0.0, kalman_occupancy)
-    occupancy_display = round(clamped)
+    occupancy_display = math.floor(clamped + 0.5)
     utilization = occupancy_display / capacity
     return occupancy_display, utilization, classify_status(utilization)
 
@@ -117,6 +161,7 @@ def build_live_venue_item(
         occupancy_display=occupancy_display,
         utilization=utilization,
         status=venue_status,
+        version=state.version,
         last_event_ts=state.last_event_ts,
         updated_at=state.updated_at,
         analytics=VenueAnalytics(
@@ -127,91 +172,194 @@ def build_live_venue_item(
     )
 
 
-async def _evaluate_venue_analytics(
-    session: AsyncSession,
-    venue: Venue,
-    state: VenueLiveState,
+async def _run_wait_estimator(
+    wait_estimator: WaitTimeEstimator,
     *,
+    venue_params: VenueParams,
     arrival_rate_lambda: float,
-    now_utc: datetime,
-) -> tuple[float | None, list[ForecastPointSchema] | None]:
-    """Safely evaluate optional WaitTimeEstimator and Forecaster providers.
+    kalman_occupancy: float,
+    cache_key: tuple[str, datetime],
+    timeout_ms: int,
+) -> float | None:
+    if cache_key in _wait_cache:
+        return _wait_cache[cache_key]
 
-    Any provider error is logged and degrades cleanly to None so /venues/live never fails.
-    """
-    wait_estimator = get_wait_estimator()
-    forecaster = get_forecaster()
-    if wait_estimator is None and forecaster is None:
-        return None, None
-
-    venue_params = VenueParams(
-        venue_id=venue.id,
-        capacity=venue.capacity,
-        service_channels_c=venue.service_channels_c,
-        service_rate_mu_per_min=(
-            float(venue.service_rate_mu_per_min)
-            if venue.service_rate_mu_per_min is not None
-            else None
-        ),
-    )
-
-    est_wait: float | None = None
-    if wait_estimator is not None:
-        try:
-            raw_wait = wait_estimator.estimate_wait_minutes(
+    try:
+        raw_wait = await asyncio.wait_for(
+            asyncio.to_thread(
+                wait_estimator.estimate_wait_minutes,
                 venue_params,
                 arrival_rate_lambda,
-                float(state.kalman_occupancy),
-            )
-            est_wait = float(raw_wait) if raw_wait is not None else None
-        except Exception:
-            logger.exception(
-                "Analytics WaitTimeEstimator failed for venue_id=%s",
-                venue.id,
-            )
-            est_wait = None
+                kalman_occupancy,
+            ),
+            timeout=timeout_ms / 1000.0,
+        )
+        est_wait = float(raw_wait) if raw_wait is not None else None
+        _wait_cache[cache_key] = est_wait
+        _prune_cache_if_needed(_wait_cache, keep_bucket=cache_key[1])
+        return est_wait
+    except TimeoutError:
+        logger.warning(
+            "Analytics WaitTimeEstimator timed out after %dms for venue_id=%s",
+            timeout_ms,
+            venue_params.venue_id,
+        )
+        return None
+    except Exception:
+        logger.exception(
+            "Analytics WaitTimeEstimator failed for venue_id=%s",
+            venue_params.venue_id,
+        )
+        return None
 
-    forecast_items: list[ForecastPointSchema] | None = None
-    if forecaster is not None:
-        try:
-            history = await get_rollup_history(
-                session,
-                venue.id,
-                now_utc - timedelta(hours=DEFAULT_FORECAST_HISTORY_HOURS),
-                now_utc,
-                fill_gaps=True,
-            )
-            points = forecaster.forecast(
+
+async def _run_forecaster(
+    forecaster: Forecaster,
+    *,
+    venue_params: VenueParams,
+    history: Sequence[RollupRow],
+    cache_key: tuple[str, datetime],
+    timeout_ms: int,
+) -> list[ForecastPointSchema] | None:
+    if cache_key in _forecast_cache:
+        return _forecast_cache[cache_key]
+
+    try:
+        points = await asyncio.wait_for(
+            asyncio.to_thread(
+                forecaster.forecast,
                 venue_params,
                 history,
                 DEFAULT_FORECAST_HORIZON_BUCKETS,
+            ),
+            timeout=timeout_ms / 1000.0,
+        )
+        forecast_items = [
+            ForecastPointSchema(
+                bucket_start=point.bucket_start.astimezone(UTC),
+                predicted_occupancy=float(point.predicted_occupancy),
+                predicted_wait_minutes=(
+                    float(point.predicted_wait_minutes)
+                    if point.predicted_wait_minutes is not None
+                    else None
+                ),
             )
-            forecast_items = [
-                ForecastPointSchema(
-                    bucket_start=point.bucket_start.astimezone(UTC),
-                    predicted_occupancy=float(point.predicted_occupancy),
-                    predicted_wait_minutes=(
-                        float(point.predicted_wait_minutes)
-                        if point.predicted_wait_minutes is not None
-                        else None
-                    ),
-                )
-                for point in points
-            ]
-        except Exception:
-            logger.exception(
-                "Analytics Forecaster failed for venue_id=%s",
-                venue.id,
-            )
-            forecast_items = None
+            for point in points
+        ]
+        _forecast_cache[cache_key] = forecast_items
+        _prune_cache_if_needed(_forecast_cache, keep_bucket=cache_key[1])
+        return forecast_items
+    except TimeoutError:
+        logger.warning(
+            "Analytics Forecaster timed out after %dms for venue_id=%s",
+            timeout_ms,
+            venue_params.venue_id,
+        )
+        return None
+    except Exception:
+        logger.exception(
+            "Analytics Forecaster failed for venue_id=%s",
+            venue_params.venue_id,
+        )
+        return None
 
-    return est_wait, forecast_items
+
+async def _evaluate_all_venue_analytics(
+    session: AsyncSession,
+    entries: list[tuple[Venue, VenueLiveState, float]],
+    *,
+    now_utc: datetime,
+    analytics_timeout_ms: int,
+) -> list[tuple[float | None, list[ForecastPointSchema] | None]]:
+    """Evaluate optional WaitTimeEstimator and Forecaster off the event loop with caching.
+
+    DB history queries run sequentially on ``session`` (only on forecast cache misses),
+    while CPU-bound provider callbacks execute concurrently via ``asyncio.to_thread``
+    under a strict timeout budget so slow or failing plugins degrade cleanly to ``None``.
+    """
+    _sync_analytics_cache()
+    wait_estimator = get_wait_estimator()
+    forecaster = get_forecaster()
+    if wait_estimator is None and forecaster is None:
+        return [(None, None) for _ in entries]
+
+    current_bucket = floor_5min(now_utc)
+    history_start = now_utc - timedelta(hours=DEFAULT_FORECAST_HISTORY_HOURS)
+
+    # Pre-fetch rollup histories sequentially on the single AsyncSession for cache misses only
+    histories_by_venue: dict[str, list[RollupRow]] = {}
+    if forecaster is not None:
+        for venue, _state, _rate in entries:
+            cache_key = (venue.id, current_bucket)
+            if cache_key not in _forecast_cache:
+                try:
+                    histories_by_venue[venue.id] = await get_rollup_history(
+                        session,
+                        venue.id,
+                        history_start,
+                        now_utc,
+                        fill_gaps=True,
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to load rollup history for venue_id=%s",
+                        venue.id,
+                    )
+
+    async def _eval_one(
+        venue: Venue,
+        state: VenueLiveState,
+        rate: float,
+    ) -> tuple[float | None, list[ForecastPointSchema] | None]:
+        venue_params = VenueParams(
+            venue_id=venue.id,
+            capacity=venue.capacity,
+            service_channels_c=venue.service_channels_c,
+            service_rate_mu_per_min=(
+                float(venue.service_rate_mu_per_min)
+                if venue.service_rate_mu_per_min is not None
+                else None
+            ),
+        )
+        cache_key = (venue.id, current_bucket)
+
+        est_wait: float | None = None
+        if wait_estimator is not None:
+            est_wait = await _run_wait_estimator(
+                wait_estimator,
+                venue_params=venue_params,
+                arrival_rate_lambda=rate,
+                kalman_occupancy=float(state.kalman_occupancy),
+                cache_key=cache_key,
+                timeout_ms=analytics_timeout_ms,
+            )
+
+        forecast_items: list[ForecastPointSchema] | None = None
+        if forecaster is not None:
+            if cache_key in _forecast_cache:
+                forecast_items = _forecast_cache[cache_key]
+            elif venue.id in histories_by_venue:
+                forecast_items = await _run_forecaster(
+                    forecaster,
+                    venue_params=venue_params,
+                    history=histories_by_venue[venue.id],
+                    cache_key=cache_key,
+                    timeout_ms=analytics_timeout_ms,
+                )
+
+        return est_wait, forecast_items
+
+    results = await asyncio.gather(
+        *(_eval_one(venue, state, rate) for venue, state, rate in entries)
+    )
+    return list(results)
 
 
 async def get_live_venue_items(
     session: AsyncSession,
     *,
     now_utc: datetime,
+    analytics_timeout_ms: int = DEFAULT_ANALYTICS_TIMEOUT_MS,
 ) -> list[LiveVenueItem]:
     """Load all active venues with live state, recent arrival rates, and optional analytics."""
     pairs = await live_state_repo.get_all_active_venues_with_state(session)
@@ -222,26 +370,32 @@ async def get_live_venue_items(
         min_bucket_start=min_bucket,
         max_bucket_start=max_bucket,
     )
-    items: list[LiveVenueItem] = []
-    for venue, state in pairs:
-        rate = recent_rates.get(venue.id, 0.0) if state.last_event_ts is not None else 0.0
-        est_wait, forecast = await _evaluate_venue_analytics(
-            session,
+    entries = [
+        (
+            venue,
+            state,
+            recent_rates.get(venue.id, 0.0) if state.last_event_ts is not None else 0.0,
+        )
+        for venue, state in pairs
+    ]
+    analytics_results = await _evaluate_all_venue_analytics(
+        session,
+        entries,
+        now_utc=now_utc,
+        analytics_timeout_ms=analytics_timeout_ms,
+    )
+    return [
+        build_live_venue_item(
             venue,
             state,
             arrival_rate_lambda=rate,
-            now_utc=now_utc,
+            est_wait_minutes=est_wait,
+            forecast=forecast,
         )
-        items.append(
-            build_live_venue_item(
-                venue,
-                state,
-                arrival_rate_lambda=rate,
-                est_wait_minutes=est_wait,
-                forecast=forecast,
-            )
+        for (venue, state, rate), (est_wait, forecast) in zip(
+            entries, analytics_results, strict=True
         )
-    return items
+    ]
 
 
 async def get_live_venues_snapshot(
@@ -249,9 +403,14 @@ async def get_live_venues_snapshot(
     *,
     now_utc: datetime,
     ws_seq: int,
+    analytics_timeout_ms: int = DEFAULT_ANALYTICS_TIMEOUT_MS,
 ) -> LiveVenuesResponse:
     """Build the full GET /api/v1/venues/live response payload."""
-    items = await get_live_venue_items(session, now_utc=now_utc)
+    items = await get_live_venue_items(
+        session,
+        now_utc=now_utc,
+        analytics_timeout_ms=analytics_timeout_ms,
+    )
     return LiveVenuesResponse(
         generated_at=now_utc.astimezone(UTC),
         ws_seq=ws_seq,

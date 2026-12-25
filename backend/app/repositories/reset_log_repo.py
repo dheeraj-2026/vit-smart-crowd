@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -60,3 +60,46 @@ async def get_reset_log(
     )
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def increment_late_events_after_reset(
+    session: AsyncSession,
+    *,
+    venue_id: str,
+    business_date: date,
+    delta: int = 1,
+    now_utc: datetime | None = None,
+    default_variance: float = 4.0,
+) -> int:
+    """Atomically increment daily_reset_log.late_events_after_reset for (venue_id, business_date).
+
+    Upserts a zero-drift placeholder row if no reset log exists yet for that business_date
+    (e.g., on day 1 after deploy or for multi-day backfills) so late counts are never lost.
+    Returns the updated late_events_after_reset total.
+    """
+    if delta <= 0:
+        return 0
+    reset_ts = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    stmt = (
+        pg_insert(DailyResetLog)
+        .values(
+            venue_id=venue_id,
+            business_date=business_date,
+            raw_before=0,
+            kalman_before=0.0,
+            variance_before=default_variance,
+            drift_delta_raw=0,
+            drift_delta_kalman=0.0,
+            late_events_after_reset=delta,
+            reset_at=reset_ts,
+        )
+        .on_conflict_do_update(
+            index_elements=["venue_id", "business_date"],
+            set_={
+                "late_events_after_reset": DailyResetLog.late_events_after_reset + delta,
+            },
+        )
+        .returning(DailyResetLog.late_events_after_reset)
+    )
+    result = await session.execute(stmt)
+    return int(result.scalar_one())

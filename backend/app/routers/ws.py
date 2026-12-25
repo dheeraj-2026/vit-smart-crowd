@@ -32,7 +32,11 @@ async def ws_live(
     queue = broadcaster.subscribe()
     try:
         snapshot_seq = broadcaster.current_seq
-        venues = await get_live_venue_items(session, now_utc=clock.now_utc())
+        venues = await get_live_venue_items(
+            session,
+            now_utc=clock.now_utc(),
+            analytics_timeout_ms=settings.analytics_timeout_ms,
+        )
         snapshot = WsSnapshotMessage(
             seq=snapshot_seq,
             server_ts=clock.now_utc(),

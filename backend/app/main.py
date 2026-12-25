@@ -53,6 +53,7 @@ def create_app(
                 )
 
         # Missed-midnight catch-up on startup
+        startup_reset_ok = False
         try:
             async with session_factory() as session:
                 await run_midnight_reset_once(
@@ -61,8 +62,11 @@ def create_app(
                     settings=cfg,
                     broadcaster=broadcaster,
                 )
+            startup_reset_ok = True
         except Exception:
-            logger.exception("Missed-midnight catch-up failed on startup")
+            logger.exception(
+                "Missed-midnight catch-up failed on startup; background loop will retry"
+            )
 
         reset_task = asyncio.create_task(
             midnight_reset_loop(
@@ -71,6 +75,7 @@ def create_app(
                 settings=cfg,
                 broadcaster=broadcaster,
                 stop_event=stop_event,
+                initial_retry=not startup_reset_ok,
             )
         )
         try:

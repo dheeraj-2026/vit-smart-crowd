@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -59,3 +59,25 @@ async def get_event_by_event_id(
     stmt = select(RawCrossingEvent).where(RawCrossingEvent.event_id == event_id)
     result = await session.execute(stmt)
     return result.scalar_one_or_none()
+
+
+async def get_venue_day_aggregate(
+    session: AsyncSession,
+    *,
+    venue_id: str,
+    since_utc: datetime,
+) -> tuple[int, datetime | None]:
+    """Compute (net_raw_occupancy, max_event_ts) for events at or after ``since_utc``."""
+    delta_expr = case((RawCrossingEvent.direction == "IN", 1), else_=-1)
+    stmt = select(
+        func.coalesce(func.sum(delta_expr), 0),
+        func.max(RawCrossingEvent.event_ts),
+    ).where(
+        RawCrossingEvent.venue_id == venue_id,
+        RawCrossingEvent.event_ts >= since_utc,
+    )
+    result = await session.execute(stmt)
+    row = result.one()
+    net_raw = int(row[0] or 0)
+    max_ts: datetime | None = row[1]
+    return net_raw, max_ts

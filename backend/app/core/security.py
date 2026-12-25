@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+from datetime import UTC, timedelta
 from typing import Annotated
 
 from fastapi import Depends, Header, HTTPException, status
@@ -14,6 +15,8 @@ from app.db.session import get_session
 from app.models.api_client import ApiClient
 from app.models.venue import Venue
 from app.repositories import api_client_repo
+
+LAST_USED_THROTTLE_INTERVAL = timedelta(seconds=60)
 
 
 def hash_api_key(plaintext_key: str) -> str:
@@ -49,7 +52,17 @@ async def require_api_client(
             detail="Invalid or inactive API key",
         )
 
-    await api_client_repo.touch_last_used(session, client.id, clock.now_utc())
+    now_utc = clock.now_utc()
+    if (
+        client.last_used_at is None
+        or (now_utc - client.last_used_at.astimezone(UTC)) >= LAST_USED_THROTTLE_INTERVAL
+    ):
+        await api_client_repo.touch_last_used(
+            session,
+            client.id,
+            now_utc,
+            min_interval=LAST_USED_THROTTLE_INTERVAL,
+        )
     return client
 
 
