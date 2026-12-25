@@ -47,3 +47,8 @@ class FrozenClock:
         if new_utc.tzinfo is None:
             raise ValueError("FrozenClock requires a timezone-aware datetime")
         self._current_utc = new_utc.astimezone(UTC)
+
+
+def get_clock() -> Clock:
+    """FastAPI dependency returning the default production clock."""
+    return SystemClock()
