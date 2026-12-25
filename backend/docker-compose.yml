@@ -1,0 +1,72 @@
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-crowd}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-crowd_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-crowd}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./docker/initdb:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-crowd} -d ${POSTGRES_DB:-crowd}"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["alembic", "upgrade", "head"]
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-crowd}:${POSTGRES_PASSWORD:-crowd_dev_password}@db:5432/${POSTGRES_DB:-crowd}
+      TIMEZONE: ${TIMEZONE:-Asia/Kolkata}
+      KALMAN_P0: ${KALMAN_P0:-4.0}
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-crowd}:${POSTGRES_PASSWORD:-crowd_dev_password}@db:5432/${POSTGRES_DB:-crowd}
+      APP_ENV: ${APP_ENV:-development}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      TIMEZONE: ${TIMEZONE:-Asia/Kolkata}
+      CORS_ORIGINS: ${CORS_ORIGINS:-["http://localhost:3000","http://localhost:5173"]}
+      KALMAN_Q: ${KALMAN_Q:-0.5}
+      KALMAN_R: ${KALMAN_R:-2.0}
+      KALMAN_P0: ${KALMAN_P0:-4.0}
+      KALMAN_LATE_R_MULTIPLIER: ${KALMAN_LATE_R_MULTIPLIER:-4.0}
+      WS_HEARTBEAT_SECONDS: ${WS_HEARTBEAT_SECONDS:-15}
+      ANALYTICS_PROVIDER: ${ANALYTICS_PROVIDER:-}
+      ANALYTICS_TIMEOUT_MS: ${ANALYTICS_TIMEOUT_MS:-250}
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=2)",
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+      start_period: 5s
+
+volumes:
+  pgdata:
